@@ -4,7 +4,11 @@ description: >
   Author EF Core entities for DevExpress XAF applications. Use when creating, modifying, or reviewing
   XAF business objects with EF Core. Covers the critical gotchas that silently break XAF: virtual properties,
   no OwnsOne, BaseObjectInt pattern, collection initialization, decimal precision, aggregated relationships,
-  DbContext registration, Web API exposure, and role permission caveats. Triggers on any XAF EF Core entity work.
+  DbContext registration, enum and Type storage, and schema updates that silently rename columns.
+  Triggers: XAF entity, BaseObjectInt, ObservableCollection, OwnsOne, [Aggregated], [NotMapped],
+  AdditionalExportedTypes, GCRecord unique index, EFCoreProvider=PostgreSql,
+  "Cannot write DateTime with Kind=Unspecified", column renamed or data in the wrong column after a schema update.
+  Do NOT use for ViewControllers, Blazor startup wiring, report parameters, navigation, or role permissions.
 ---
 
 # XAF EF Core Entity Authoring
@@ -48,7 +52,7 @@ public virtual IList<ContactPerson> ContactPersons { get; set; } = new Observabl
 
 - `[Aggregated]` = cascade delete + children cannot exist without parent
 - Do NOT use `[Aggregated]` on many-to-many or optional references
-- Non-aggregated nav properties use `DeleteBehavior.SetNull` by default
+- Non-aggregated nav properties use `DeleteBehavior.SetNull` by default, but only when the foreign key is nullable. With a required key (`Guid ProjectId`), deleting the parent deletes the children
 - When removing items in a loop, use `while (col.Count > 0) { col.Remove(col[0]); }` — never `Clear()`
 
 ### Explicit foreign key properties
@@ -74,20 +78,27 @@ modelBuilder.Entity<TimeEntry>()
 
 ### [NotMapped] computed properties for UI
 
-Use `[NotMapped]` properties with `[ImmediatePostData]` for UI-friendly access (type pickers, enum dropdowns) backed by persistent string fields.
+Use `[NotMapped]` properties with `[ImmediatePostData]` for UI-friendly access (type pickers, enum dropdowns) backed by persistent string fields. The getter and setter **must** read and write the persistent property. With two auto-properties, the value picked in the UI is lost on save, without an error.
 
 ```csharp
 [NotMapped]
 [TypeConverter(typeof(LocalizedClassInfoTypeConverter))]
 [ImmediatePostData]
-public Type DataType { get; set; }  // UI-friendly
+public virtual Type? DataType  // UI-friendly
+{
+    get => DataTypeName is null ? null : XafTypesInfo.Instance.FindTypeInfo(DataTypeName)?.Type;
+    set => DataTypeName = value?.FullName;
+}
 
-public virtual string DataTypeName { get; set; }  // Persisted
+[Browsable(false)]
+public virtual string? DataTypeName { get; set; }  // Persisted
 ```
+
+See [Type Storage](#type-storage) for why this stores `FullName`.
 
 ## BaseObjectInt Pattern
 
-For int auto-increment keys (instead of XAF's default Guid `BaseObject`). Origin: `C:\Projects\XafSearch`.
+For int auto-increment keys (instead of XAF's default Guid `BaseObject`).
 
 ```csharp
 public abstract class BaseObjectInt : IXafEntityObject, IObjectSpaceLink
@@ -106,11 +117,14 @@ public abstract class BaseObjectInt : IXafEntityObject, IObjectSpaceLink
         set => ObjectSpace = value;
     }
 
-    public virtual void OnCreated() { }
-    public virtual void OnSaving() { }
-    public virtual void OnLoaded() { }
+    public virtual void OnCreated() { }  // new object: set defaults, ObjectSpace is available
+    public virtual void OnSaving() { }   // before the save: fill derived values
+    public virtual void OnLoaded() { }   // after loading: properties are filled, ObjectSpace is available
 }
 ```
+
+- **Never use `ObjectSpace` in a constructor.** XAF sets it after construction, so it is still `null` there. Use `OnCreated`.
+- **No soft delete and no optimistic locking.** Those need `IDeferredDeletion` and `IOptimisticLock`, which XAF's own `BaseObject` implements and this class does not. Deleting removes the row, and the table has no `GCRecord` or `OptimisticLockField` column. Implement the interfaces if you need them.
 
 ## Essential Attributes
 
@@ -123,6 +137,8 @@ public abstract class BaseObjectInt : IXafEntityObject, IObjectSpaceLink
 | `[VisibleInListView(false)]` | Hide from list views (e.g., ID column) |
 | `[DomainComponent]` | Marks non-persistent objects for XAF discovery |
 | `[RuleFromBoolProperty]` | Validation via computed bool properties |
+| `[ImmediatePostData]` | Passes the edited value to the object at once, so dependent values refresh |
+| `[Column("old_name")]` | Maps a property to an existing column with another name |
 
 ## EF Core ValueConverter for unsupported types
 
@@ -141,7 +157,7 @@ entity.Property(e => e.BackColor).HasConversion<NullableColorToInt32Converter>()
 
 ## Unique Indexes with GCRecord filter
 
-For soft-delete compatibility, filter unique constraints to exclude soft-deleted rows:
+For soft-delete compatibility, filter unique constraints to exclude soft-deleted rows. This only works for types with a `GCRecord` column (XAF's `BaseObject`, not `BaseObjectInt` above):
 
 ```csharp
 b.HasIndex(nameof(ClassName)).IsUnique().HasFilter("\"GCRecord\" = 0");
@@ -149,7 +165,14 @@ b.HasIndex(nameof(ClassName)).IsUnique().HasFilter("\"GCRecord\" = 0");
 
 ## Enum Storage
 
-XAF stores enums as strings in the database (e.g., `TimeEntryStatus.Draft` becomes `"Draft"`). When bridging to external systems (e.g., SQLite in a mobile app), cast to `(int)` for storage and back to enum string for OData POST.
+XAF adds no conversion of its own, so EF Core's default applies: an enum is an `int` column (`TimeEntryStatus.Draft` is stored as `0`). Two consequences:
+
+- **Give the members explicit values** (`Draft = 0, Approved = 1`). Inserting a member in the middle otherwise changes the meaning of stored rows.
+- To store the name instead, configure it per property:
+
+```csharp
+modelBuilder.Entity<TimeEntry>().Property(e => e.Status).HasConversion<string>().HasMaxLength(50);
+```
 
 ## EF Core Interceptors with XAF
 
@@ -184,17 +207,52 @@ Every new entity needs:
 3. Web API registration in `Startup.cs` if exposed via OData — missing = 404
 4. `AdditionalExportedTypes.Add(typeof(T))` in Module if not auto-discovered
 
+## Schema Updates: Removing and Adding a Column Can Become a Rename
+
+XAF's database update compares the database with the model through EF Core's model differ. If **one** update removes a column and adds another with the same definition (type, length, nullability) to the same table, the differ treats that as a rename. The old values then appear in the new column, without an error:
+
+```csharp
+// before: public virtual string? Notes { get; set; }
+// after:  public virtual string? Comment { get; set; }   -> Comment now holds the old Notes
+```
+
+If the removed column was a key-like `Guid` and the new one is a reference, the update can fail on the foreign key instead.
+
+**Fix:** remove and add in two separate updates. Release the version without `Notes`, let the database update run, then add `Comment`. The first update drops the `Notes` column **with its data**: `DropUnusedObjects = false` (the default) only protects tables, schemas and sequences.
+
+**If you do want a rename**, do not rely on this. It only happens when nothing but the name differs: with `[MaxLength(200)]` added to the new property, the update drops the old column with its data. With two new columns that fit, the values can land in the wrong one. Keep the column instead: `[Column("Notes")] public virtual string? Comment { get; set; }`.
+
+To see what an update will do before it runs:
+
+```csharp
+using var updater = new EFCoreDatabaseSchemaUpdater(dbContext);
+foreach (var op in updater.GetMigrationOperations())
+    Console.WriteLine(op switch   // using Microsoft.EntityFrameworkCore.Migrations.Operations;
+    {
+        RenameColumnOperation r => $"RENAME {r.Table}: {r.Name} -> {r.NewName}",
+        DropColumnOperation d => $"DROP {d.Table}.{d.Name} (data is lost)",
+        _ => op.GetType().Name
+    });
+```
+
 ## OnModelCreating Boilerplate
 
 ```csharp
 protected override void OnModelCreating(ModelBuilder modelBuilder)
 {
     base.OnModelCreating(modelBuilder);
+    // Soft delete: GCRecord column plus a query filter, for IDeferredDeletion types
     modelBuilder.UseDeferredDeletion(this);
+    // Concurrency check: OptimisticLockField column, for IOptimisticLock types
     modelBuilder.UseOptimisticLock();
+    // Deleting the parent: SetNull for plain collections, Cascade for [Aggregated] ones.
+    // Only for nullable foreign keys: a required key keeps EF's Cascade.
+    // With soft delete, only children that are loaded are changed; the others keep pointing at the deleted parent.
     modelBuilder.SetOneToManyAssociationDeleteBehavior(DeleteBehavior.SetNull, DeleteBehavior.Cascade);
+    // Entities report their own changes; this is why every property must be virtual
     modelBuilder.HasChangeTrackingStrategy(
         ChangeTrackingStrategy.ChangingAndChangedNotificationsWithOriginalValues);
+    // Loading fills the backing fields, so property setters do not run
     modelBuilder.UsePropertyAccessMode(PropertyAccessMode.PreferFieldDuringConstruction);
     // ... entity-specific configuration
 }
