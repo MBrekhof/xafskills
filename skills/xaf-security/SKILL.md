@@ -9,14 +9,34 @@ description: >
 
 # XAF Security & Permissions
 
-## Two-Level Permission System
+## How Type and Object Permissions Combine
 
-Both levels must allow access for a user to see data:
+The most specific explicit permission wins: member, then object, then type, then the role's Permission Policy ([docs 116172](https://docs.devexpress.com/eXpressAppFramework/116172)). It is **not** "both levels must allow". Within one role, for Read:
 
-1. **Type-level**: "Can this role read Client entities?" — `AddTypePermissionsRecursively<Client>(SecurityOperations.Read)`
-2. **Object-level**: "Can this user read THIS specific TimeEntry?" — `AddObjectPermissionFromLambda<TimeEntry>(...)`
+| Type permission | Object permission | Rows the user sees |
+|---|---|---|
+| Deny | none | none |
+| **Deny** | **Allow [criteria]** | **only matching rows** |
+| Allow | Allow [criteria] | **ALL rows: the object Allow does nothing** |
+| Allow | Deny [criteria] | all rows except matching ones |
+| not set, policy `DenyAllByDefault` | Allow [criteria] | matching rows, **plus rows granted automatically** (see below) |
+| not set, policy `ReadOnlyAllByDefault` / `AllowAllByDefault` | Allow [criteria] | **ALL rows** |
 
-If type-level denies, object-level is never checked.
+If a row matches both an object Allow and an object Deny, Deny wins. Write and Delete follow the same table, except that `ReadOnlyAllByDefault` opens only Read. **Create is type-level only**: `AddObjectPermission` throws `ArgumentOutOfRangeException` for `SecurityOperations.Create` and for combinations that contain it.
+
+**To restrict a role to some rows, use type Deny plus object Allow** ([docs 113152](https://docs.devexpress.com/eXpressAppFramework/113152) use the same pattern):
+
+```csharp
+role.AddTypePermission<TimeEntry>(SecurityOperations.Read, SecurityPermissionState.Deny);
+role.AddObjectPermissionFromLambda<TimeEntry>(
+    SecurityOperations.Read,
+    t => t.User!.ID == (Guid)CurrentUserIdOperator.CurrentUserId(),
+    SecurityPermissionState.Allow);
+```
+
+- **Never add a type Allow for a type you filter with an object Allow**: every row becomes readable.
+- **Set the type Deny explicitly**, even under `DenyAllByDefault`. Without it, XAF can grant the type automatically through an association or a reference property ([docs 116170](https://docs.devexpress.com/eXpressAppFramework/116170)). With `AutoAssociationReferencePropertyMode = AllMembers` (set by the Template Kit), a role that reads `Job` also reads every `TimeEntry` that a `Job.TimeEntry` property points at, next to the rows your criteria allow.
+- **A Deny only counts inside its own role.** With the default `RolesMergingMode.GrantedInAnyRole`, a second role that allows the type shows the user all rows ([docs 400290](https://docs.devexpress.com/eXpressAppFramework/400290)).
 
 ## Setting Permissions in Updater.cs
 
@@ -29,6 +49,7 @@ role.AddTypePermissionsRecursively<Client>(SecurityOperations.ReadWriteAccess, S
 ### Object-level with lambda (owner filtering)
 
 ```csharp
+role.AddTypePermission<TimeEntry>(SecurityOperations.ReadWriteAccess, SecurityPermissionState.Deny);
 role.AddObjectPermissionFromLambda<TimeEntry>(
     SecurityOperations.ReadWriteAccess,
     t => t.User!.ID == (Guid)CurrentUserIdOperator.CurrentUserId(),
@@ -38,6 +59,7 @@ role.AddObjectPermissionFromLambda<TimeEntry>(
 ### Object-level with string criteria
 
 ```csharp
+role.AddTypePermission<Project>(SecurityOperations.Read, SecurityPermissionState.Deny);
 role.AddObjectPermission<Project>(
     SecurityOperations.Read,
     "ProjectAssignments[User.ID = CurrentUserId()]",
@@ -46,7 +68,10 @@ role.AddObjectPermission<Project>(
 
 ### Member-level (specific properties)
 
+The type Deny matters here too: without it, a role that can write an object with a reference to `ApplicationUser` can also write that user's `StoredPassword` (`AllMembers` mode).
+
 ```csharp
+role.AddTypePermission<ApplicationUser>(SecurityOperations.Write, SecurityPermissionState.Deny);
 role.AddMemberPermissionFromLambda<ApplicationUser>(
     SecurityOperations.Write, "StoredPassword",
     u => u.ID == (Guid)CurrentUserIdOperator.CurrentUserId(),
@@ -65,8 +90,8 @@ XAF creates roles on first run with `if (role == null)` checks. If the role alre
 ((SecurityStrategy)securityStrategy).PermissionsReloadMode = PermissionsReloadMode.NoCache;
 ```
 
-- `NoCache` (default): Permissions checked fresh on every access. Required for live role switching. Higher DB load.
-- `CacheOnFirstAccess`: Cached per session. Better performance but changes require re-login.
+- `NoCache` (default): Permissions are loaded once per DbContext, so a new object space sees changed roles. Required for live role switching. Higher DB load.
+- `CacheOnFirstAccess`: Cached until the user logs out. Fewer queries, but changes require re-login. No effect in the stateless XAF Web API Service ([docs 115638](https://docs.devexpress.com/eXpressAppFramework/115638)).
 
 ## Seed Data Pattern
 
@@ -142,9 +167,13 @@ Works the same for `AllowNew`, `AllowDelete`, and any XAF `BoolList`.
 If users need to unpin/remove items, the role must include Delete:
 
 ```csharp
-role.AddTypePermissionsRecursively<UserPreference>(
-    SecurityOperations.ReadWriteAccess + ";" + SecurityOperations.Delete,
+const string ReadWriteDelete = SecurityOperations.ReadWriteAccess + ";" + SecurityOperations.Delete;
+role.AddTypePermission<UserPreference>(ReadWriteDelete, SecurityPermissionState.Deny);
+role.AddObjectPermissionFromLambda<UserPreference>(
+    ReadWriteDelete,
+    p => p.User!.ID == (Guid)CurrentUserIdOperator.CurrentUserId(),   // own rows only
     SecurityPermissionState.Allow);
+role.AddTypePermission<UserPreference>(SecurityOperations.Create, SecurityPermissionState.Allow);
 ```
 
 Missing Delete causes "prohibited by security rules" on remove operations.
