@@ -22,7 +22,7 @@ The most specific explicit permission wins: member, then object, then type, then
 | not set, policy `DenyAllByDefault` | Allow [criteria] | matching rows, **plus rows granted automatically** (see below) |
 | not set, policy `ReadOnlyAllByDefault` / `AllowAllByDefault` | Allow [criteria] | **ALL rows** |
 
-If a row matches both an object Allow and an object Deny, Deny wins. Write and Delete follow the same table, except that `ReadOnlyAllByDefault` opens only Read. **Create is type-level only**: `AddObjectPermission` throws `ArgumentOutOfRangeException` for `SecurityOperations.Create` and for combinations that contain it.
+If a row matches both an object Allow and an object Deny, Deny wins. Write and Delete follow the same table, except that `ReadOnlyAllByDefault` opens only Read and Navigate. **Create is type-level only**: `AddObjectPermission` throws `ArgumentOutOfRangeException` for `SecurityOperations.Create` and for combinations that contain it.
 
 **To restrict a role to some rows, use type Deny plus object Allow** ([docs 113152](https://docs.devexpress.com/eXpressAppFramework/113152) use the same pattern):
 
@@ -35,10 +35,37 @@ role.AddObjectPermissionFromLambda<TimeEntry>(
 ```
 
 - **Never add a type Allow for a type you filter with an object Allow**: every row becomes readable.
-- **Set the type Deny explicitly**, even under `DenyAllByDefault`. Without it, XAF can grant the type automatically through an association or a reference property ([docs 116170](https://docs.devexpress.com/eXpressAppFramework/116170)). With `AutoAssociationReferencePropertyMode = AllMembers` (set by the Template Kit), a role that reads `Job` also reads every `TimeEntry` that a `Job.TimeEntry` property points at, next to the rows your criteria allow.
-- **A Deny only counts inside its own role.** With the default `RolesMergingMode.GrantedInAnyRole`, a second role that allows the type shows the user all rows ([docs 400290](https://docs.devexpress.com/eXpressAppFramework/400290)).
+- **Set the type Deny explicitly**, even under `DenyAllByDefault`. Without it, XAF grants access automatically, next to the rows your criteria allow ([docs 116170](https://docs.devexpress.com/eXpressAppFramework/116170)):
+  - **One-to-many association**: a role that reads `TeamMember` and has no permission on `TimeEntry` reads **every** `TimeEntry` through `TeamMember.TimeEntries`. On 26.1 this also happened in a role that has the object Allow (measured: 10000 rows visible instead of 5000). 26.2 keeps the criteria in that case.
+  - **Plain reference property**, with `AutoAssociationReferencePropertyMode = AllMembers` (set by the Template Kit): a role that reads `Job` also reads every `TimeEntry` that a `Job.TimeEntry` property points at.
+- **A Deny only counts inside its own role.** With the default `RolesMergingMode.GrantedInAnyRole`, the user sees the rows of all their roles together ([docs 400290](https://docs.devexpress.com/eXpressAppFramework/400290)). **A second role can open the filtered type even if it never mentions it**: through an association or a reference as above, or through a `ReadOnlyAllByDefault` or `AllowAllByDefault` policy. Set the type Deny in **every** role that the user can have next to the filtered one.
+- **Object permissions are inherited.** An object Allow on a base class (`Document`, `IsPublic = true`) also opens the matching rows of a derived class (`Contract`), even when `Contract` has its own type Deny and criteria. To narrow the derived class, add an object Deny on it for the rows that must stay hidden.
+- **Known cost of the type Deny**: on an existing record, that role cannot fill an *empty* association property that points to the filtered type, even when only Read is filtered (measured on 26.1 and 26.2). A plain reference without an association can be filled.
+
+### Saving needs Read as well
+
+XAF checks these on every save, for the object and for each changed property:
+
+| Operation | Permissions the role needs |
+|---|---|
+| Save a new object | Create + Write + **Read** |
+| Save a changed object | Write + **Read** |
+
+- **New object**: the criteria are judged on the object as it is being saved. With an owner filter, set the owner before the commit (for example in `OnCreated`); otherwise the user cannot save their own new record.
+- **Changed object, ordinary property**: the criteria must hold **both before the first change and at the save**. A role that may only write `Draft` orders cannot set an `Approved` order back to `Draft`.
+- **Changed object, reference property: only the new state is checked.** If a role reads all orders and may write its own (`Owner.ID = CurrentUserId()`), code that sets `order.Owner` to the current user takes over someone else's order, and the save succeeds (measured on 26.2 through a secured object space). Filter Read with the same criteria as Write, or check the old owner in code before the change.
+- The same checks apply to records that your code creates or changes in the user's secured object space.
+
+### Prove a filter with counts
+
+"The list looks right" does not prove a filter: an automatic grant shows extra rows that look normal. For each role:
+
+1. Compare the number of rows the user sees with a `SELECT COUNT(*)` that has the same condition.
+2. Request a row of someone else by key through the Web API. The answer must be 404.
 
 ## Setting Permissions in Updater.cs
+
+The filtered examples assume a role with `PermissionPolicy = SecurityPermissionPolicy.DenyAllByDefault`. Under `AllowAllByDefault`, every operation you do not deny stays open for all rows: a Deny for `ReadWriteAccess` still lets the user delete other people's records.
 
 ### Type-level (broad access)
 
@@ -68,10 +95,14 @@ role.AddObjectPermission<Project>(
 
 ### Member-level (specific properties)
 
-The type Deny matters here too: without it, a role that can write an object with a reference to `ApplicationUser` can also write that user's `StoredPassword` (`AllMembers` mode).
+The type Deny matters here too, for **Read and Write**. Without it, in `AllMembers` mode, a role that can read or write an object with a plain reference to `ApplicationUser` (such as `CreatedBy`) can also read or write that user's `StoredPassword`.
 
 ```csharp
-role.AddTypePermission<ApplicationUser>(SecurityOperations.Write, SecurityPermissionState.Deny);
+role.AddTypePermission<ApplicationUser>(SecurityOperations.ReadWriteAccess, SecurityPermissionState.Deny);
+role.AddObjectPermissionFromLambda<ApplicationUser>(   // saving needs Read on the own record
+    SecurityOperations.Read,
+    u => u.ID == (Guid)CurrentUserIdOperator.CurrentUserId(),
+    SecurityPermissionState.Allow);
 role.AddMemberPermissionFromLambda<ApplicationUser>(
     SecurityOperations.Write, "StoredPassword",
     u => u.ID == (Guid)CurrentUserIdOperator.CurrentUserId(),

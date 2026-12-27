@@ -12,7 +12,7 @@ These skills prevent AI coding agents from hitting the silent gotchas that make 
 
 | Skill | What it covers |
 |---|---|
-| **xaf-efcore-entities** | Entity authoring: virtual properties, no OwnsOne, BaseObjectInt, ObservableCollection, decimal precision, PostgreSQL DateTime trap, GCRecord indexes, ValueConverters |
+| **xaf-efcore-entities** | Entity authoring: virtual properties, no OwnsOne, BaseObjectInt, ObservableCollection, decimal precision, PostgreSQL DateTime trap, GCRecord indexes, ValueConverters, schema updates that rename columns |
 | **xaf-blazor-startup** | Startup.cs configuration: service registration order, middleware pipeline, JWT auth, OData/Web API, module lifecycle, non-persistent objects |
 | **xaf-security** | Permissions: type/object/member-level security, role export/import, PermissionsReloadMode, background job auth, CurrentUserIdOperator |
 | **xaf-reporting** | ReportsV2: parameter objects, Visible=false gotcha, GetCriteria() vs FilterString, PredefinedReportsUpdater |
@@ -27,7 +27,7 @@ These skills prevent AI coding agents from hitting the silent gotchas that make 
 | **xaf-conditional-appearance** | Data-driven appearance rules from the database via AppearanceController.CollectAppearanceRules + IAppearanceRuleProperties adapter, with immediate-effect cache invalidation |
 | **xaf-navigation-hub** | Card-based DashboardView launchpad as startup view: IModelNavigationHub, permission-filtered tiles via ShowNavigationItemController, per-user pinned favorites |
 | **xaf-environment-auth** | SSO vs password authentication switched by ASPNETCORE_ENVIRONMENT (not #if DEBUG), with the HangfireJob service-account carve-out |
-| **xaf-playwright-testing** | E2E testing XAF Blazor with Playwright + NUnit: AuthenticatedTestBase, multi-fallback selectors, screenshot-on-failure, NetworkIdle timing |
+| **xaf-playwright-testing** | E2E testing XAF Blazor with Playwright + NUnit: AuthenticatedTestBase, login retry, waiting for the Blazor circuit, filling date and lookup editors, screenshot-on-failure |
 | **xaf-easytest-authoring** | EasyTest functional tests driving real WinForms + Blazor UI from one test body: derive captions/guards from entities & ViewControllers, semantic API cheat-sheet, EasyTest project wiring, and the locale/nested-grid/Blazor-driver gotchas |
 
 ## Installation
